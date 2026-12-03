@@ -18,6 +18,10 @@ use crate::MMTK;
 use enum_map::Enum;
 use enum_map::EnumMap;
 
+/// Bytes copied with PromoteToMature semantics, summed from the
+/// per-worker counts at each worker's copy-context release.
+pub static PROMOTED_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 use super::alloc::allocator::AllocatorContext;
 
 const MAX_COPYSPACE_COPY_ALLOCATORS: usize = 1;
@@ -62,6 +66,8 @@ pub struct GCWorkerCopyContext<VM: VMBinding> {
     config: CopyConfig<VM>,
     /// Latched per pause; never enabled for full-heap copies or other plans.
     omit_promotion_unlog: bool,
+    /// This worker's promoted bytes since its last release.
+    promoted_bytes: usize,
 }
 
 impl<VM: VMBinding> GCWorkerCopyContext<VM> {
@@ -88,6 +94,9 @@ impl<VM: VMBinding> GCWorkerCopyContext<VM> {
                 "Attempted to copy an object of {} bytes (> {}) which should be allocated with LOS and not be copied.",
                 bytes, self.config.constraints.max_non_los_default_alloc_bytes
             );
+        }
+        if matches!(semantics, CopySemantics::PromoteToMature) {
+            self.promoted_bytes += bytes;
         }
         match self.config.copy_mapping[semantics] {
             CopySelector::CopySpace(index) => {
@@ -166,6 +175,10 @@ impl<VM: VMBinding> GCWorkerCopyContext<VM> {
 
     /// Release the copying allocators.
     pub fn release(&mut self) {
+        if self.promoted_bytes != 0 {
+            PROMOTED_BYTES.fetch_add(self.promoted_bytes, std::sync::atomic::Ordering::Relaxed);
+            self.promoted_bytes = 0;
+        }
         // Delegate to release() for each policy copy context
         for (_, selector) in self.config.copy_mapping.iter() {
             match selector {
@@ -196,6 +209,7 @@ impl<VM: VMBinding> GCWorkerCopyContext<VM> {
             immix_hybrid: unsafe { MaybeUninit::uninit().assume_init() },
             config,
             omit_promotion_unlog: false,
+            promoted_bytes: 0,
         };
         let context = Arc::new(AllocatorContext::new(mmtk));
 
@@ -238,6 +252,7 @@ impl<VM: VMBinding> GCWorkerCopyContext<VM> {
             immix_hybrid: unsafe { MaybeUninit::uninit().assume_init() },
             config: CopyConfig::default(),
             omit_promotion_unlog: false,
+            promoted_bytes: 0,
         }
     }
 }

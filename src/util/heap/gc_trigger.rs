@@ -35,6 +35,9 @@ pub struct GCTrigger<VM: VMBinding> {
     /// this does no eager work (no mapping, no copying); the new budget simply takes effect at
     /// the next trigger evaluation / collection.
     nursery_scale: AtomicUsize,
+    /// Survival-driven multiplier on a `Bounded` nursery's max budget
+    /// (default 1; the plan doubles or halves it, see MMTK_NURSERY_ADAPT).
+    nursery_boost: AtomicUsize,
     scheduler: Arc<GCWorkScheduler<VM>>,
     options: Arc<Options>,
     state: Arc<GlobalState>,
@@ -87,6 +90,7 @@ impl<VM: VMBinding> GCTrigger<VM> {
             options,
             request_flag: AtomicBool::new(false),
             nursery_scale: AtomicUsize::new(1),
+            nursery_boost: AtomicUsize::new(1),
             scheduler,
             state,
         }
@@ -98,6 +102,16 @@ impl<VM: VMBinding> GCTrigger<VM> {
     /// heap). Takes effect lazily at the next trigger check. `scale` is clamped to >= 1.
     pub fn set_nursery_scale(&self, scale: usize) {
         self.nursery_scale.store(scale.max(1), Ordering::Relaxed);
+    }
+
+    /// Set the survival-driven nursery multiplier (clamped to >= 1).
+    pub fn set_nursery_boost(&self, boost: usize) {
+        self.nursery_boost.store(boost.max(1), Ordering::Relaxed);
+    }
+
+    /// The current survival-driven nursery multiplier.
+    pub fn nursery_boost(&self) -> usize {
+        self.nursery_boost.load(Ordering::Relaxed)
     }
 
     /// Set the plan. This is called in `create_plan()` after we created a boxed plan.
@@ -258,10 +272,26 @@ impl<VM: VMBinding> GCTrigger<VM> {
                 let scaled = max.saturating_mul(scale);
                 let quarter_heap =
                     conversions::pages_to_bytes(self.policy.get_current_heap_size_in_pages()) / 4;
-                std::cmp::max(
+                let base = std::cmp::max(
                     self.scaled_bounded_min(min),
                     std::cmp::min(scaled, quarter_heap),
-                )
+                );
+                // The survival-driven boost multiplies the clamped
+                // budget. A growing heap adds the boosted part as headroom
+                // (SpaceOverheadTrigger), so it is capped by
+                // MMTK_NURSERY_ADAPT_MAX_MB instead of the quarter-heap rule; a
+                // fixed heap keeps the quarter-heap cap.
+                let boost = self.nursery_boost.load(Ordering::Relaxed);
+                if boost <= 1 {
+                    base
+                } else {
+                    let cap = if self.policy.can_heap_size_grow() {
+                        nursery_adapt_max_bytes()
+                    } else {
+                        quarter_heap
+                    };
+                    std::cmp::max(base, std::cmp::min(base.saturating_mul(boost), cap))
+                }
             }
             NurserySize::ProportionalBounded { min: _, max } => {
                 let heap_size_bytes =
@@ -342,6 +372,20 @@ impl<VM: VMBinding> GCTrigger<VM> {
     pub fn get_min_nursery_pages(&self) -> usize {
         crate::util::conversions::bytes_to_pages_up(self.get_min_nursery_bytes())
     }
+}
+
+/// MMTK_NURSERY_ADAPT_MAX_MB, the largest boosted nursery on a
+/// growing heap (default 1024).
+fn nursery_adapt_max_bytes() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("MMTK_NURSERY_ADAPT_MAX_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v >= 1)
+            .unwrap_or(1024)
+            << 20
+    })
 }
 
 /// Provides statistics about the space. This is exposed to bindings, as it is used
