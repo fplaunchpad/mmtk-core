@@ -25,6 +25,10 @@ pub struct ConcurrentTraceObjects<
     // recursively generated objects
     next_objects: VectorQueue<ObjectReference>,
     worker: *mut GCWorker<VM>,
+    // Per-packet counts, published once in do_work instead of
+    // one global fetch_add per object.
+    traced: usize,
+    marked_bytes: usize,
 }
 
 impl<VM: VMBinding, P: ConcurrentPlan<VM = VM> + PlanTraceObject<VM>, const KIND: TraceKind>
@@ -42,6 +46,8 @@ impl<VM: VMBinding, P: ConcurrentPlan<VM = VM> + PlanTraceObject<VM>, const KIND
             objects: Some(objects),
             next_objects: VectorQueue::default(),
             worker: std::ptr::null_mut(),
+            traced: 0,
+            marked_bytes: 0,
         }
     }
 
@@ -73,7 +79,7 @@ impl<VM: VMBinding, P: ConcurrentPlan<VM = VM> + PlanTraceObject<VM>, const KIND
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return object;
         }
-        crate::plan::concurrent::diag::TRACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.traced += 1;
         let new_object = self
             .plan
             .trace_object::<Self, KIND>(self, object, self.worker());
@@ -83,16 +89,49 @@ impl<VM: VMBinding, P: ConcurrentPlan<VM = VM> + PlanTraceObject<VM>, const KIND
     }
 
     fn trace_objects(&mut self, objects: &[ObjectReference]) {
-        for o in objects.iter() {
-            self.trace_object(*o);
+        // Marking is memory-latency bound (one cold object per
+        // trace). Prefetch the object a few entries ahead so its header and
+        // first fields are in cache when it is marked and scanned.
+        // Distance from MMTK_MARK_PREFETCH (default 8, 0 = off);
+        // the object's mark-bit byte is prefetched too.
+        let ahead = mark_prefetch_distance();
+        if ahead == 0 {
+            for o in objects.iter() {
+                self.trace_object(*o);
+            }
+            return;
+        }
+        for i in 0..objects.len() {
+            if i + ahead < objects.len() {
+                Self::prefetch(objects[i + ahead]);
+            }
+            self.trace_object(objects[i]);
+        }
+    }
+
+    #[inline(always)]
+    fn prefetch(o: ObjectReference) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+            let a = o.to_raw_address().as_usize();
+            // The OCaml header is the word before the object reference.
+            _mm_prefetch::<_MM_HINT_T0>((a - 8) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>((a + 56) as *const i8);
+            if let crate::util::metadata::MetadataSpec::OnSide(side) =
+                VM::VMObjectModel::LOCAL_MARK_BIT_SPEC.as_spec()
+            {
+                let m = crate::util::metadata::side_metadata::address_to_meta_address(
+                    side,
+                    o.to_raw_address(),
+                );
+                _mm_prefetch::<_MM_HINT_T0>(m.as_usize() as *const i8);
+            }
         }
     }
 
     fn scan_and_enqueue(&mut self, object: ObjectReference) {
-        crate::plan::concurrent::diag::MARKED_BYTES.fetch_add(
-            VM::VMObjectModel::get_current_size(object),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        self.marked_bytes += VM::VMObjectModel::get_current_size(object);
         crate::plan::tracing::SlotIterator::<VM>::iterate_fields(
             object,
             self.worker().tls.0,
@@ -169,6 +208,17 @@ impl<VM: VMBinding, P: ConcurrentPlan<VM = VM> + PlanTraceObject<VM>, const KIND
             num_next_objects,
             iterations
         );
+        // Publish before flush: the mark quantum reads TRACED between packets.
+        if self.traced > 0 {
+            crate::plan::concurrent::diag::TRACED
+                .fetch_add(self.traced, std::sync::atomic::Ordering::Relaxed);
+            self.traced = 0;
+        }
+        if self.marked_bytes > 0 {
+            crate::plan::concurrent::diag::MARKED_BYTES
+                .fetch_add(self.marked_bytes, std::sync::atomic::Ordering::Relaxed);
+            self.marked_bytes = 0;
+        }
         self.flush();
     }
 }
@@ -324,4 +374,15 @@ impl<VM: VMBinding, P: ConcurrentPlan<VM = VM> + PlanTraceObject<VM>, const KIND
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.base
     }
+}
+
+/// Prefetch distance for the mark loop (MMTK_MARK_PREFETCH).
+fn mark_prefetch_distance() -> usize {
+    static D: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *D.get_or_init(|| {
+        std::env::var("MMTK_MARK_PREFETCH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8)
+    })
 }
