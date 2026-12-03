@@ -57,6 +57,28 @@ pub trait ConcurrentPlan: Plan {
         false
     }
 
+    /// For a VM-side barrier pre-filter: a range `[lo, hi)` in which every
+    /// object is young, and the flag that is set while a marking cycle is
+    /// open.
+    ///
+    /// The range is a lower bound on the young generation, not all of it:
+    /// young objects may also live outside it (for example young large
+    /// objects). A VM may therefore treat "inside the range" as proof that an
+    /// object or slot is young, but must not treat "outside the range" as
+    /// proof that it is old.
+    ///
+    /// `None` when the plan has no such single range (then the VM must not
+    /// filter).
+    fn barrier_filter_info(
+        &self,
+    ) -> Option<(
+        crate::util::Address,
+        crate::util::Address,
+        &std::sync::atomic::AtomicBool,
+    )> {
+        None
+    }
+
     /// Did the pause that JUST ENDED complete a marking cycle (`FinalMark` or
     /// a full STW GC)? Readable after `end_of_gc` has cleared the current
     /// pause — for end-of-collection accounting (a binding's major-cycle
