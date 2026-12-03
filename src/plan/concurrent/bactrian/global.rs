@@ -1175,8 +1175,11 @@ impl<VM: VMBinding> Bactrian<VM> {
                 return;
             }
             let before = trig.get_max_nursery_pages();
-            let can_grow = boost < nursery_boost_max() && {
-                trig.set_nursery_boost(boost * 2);
+            // The next boost, clamped so a maximum that is not a power of two
+            // is never exceeded.
+            let next = (boost * 2).min(nursery_boost_max());
+            let can_grow = next > boost && {
+                trig.set_nursery_boost(next);
                 let grown = trig.get_max_nursery_pages() * 4 >= before * 5;
                 trig.set_nursery_boost(boost);
                 grown
@@ -1187,7 +1190,7 @@ impl<VM: VMBinding> Bactrian<VM> {
                 // at boost 1, then 95 % at 2-16x).
                 self.survival_before_grow_pm
                     .fetch_max(ewma, Ordering::Relaxed);
-                set(boost * 2, "grow");
+                set(next, "grow");
             } else if start > 0 && ewma * 5 > start * 4 {
                 // At the top and survival has not fallen by a fifth.
                 self.survival_before_grow_pm.store(0, Ordering::Relaxed);
