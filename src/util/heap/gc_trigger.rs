@@ -254,6 +254,17 @@ impl<VM: VMBinding> GCTrigger<VM> {
 
     /// Return upper bound of the nursery size (in number of bytes)
     pub fn get_max_nursery_bytes(&self) -> usize {
+        self.max_nursery_bytes_with_boost(self.nursery_boost.load(Ordering::Relaxed))
+    }
+
+    /// The nursery upper bound (in pages) as it would be without the
+    /// survival-driven boost. The difference to `get_max_nursery_pages` is the
+    /// boosted part, also when a size cap has cut the boost short.
+    pub fn get_unboosted_max_nursery_pages(&self) -> usize {
+        crate::util::conversions::bytes_to_pages_up(self.max_nursery_bytes_with_boost(1))
+    }
+
+    fn max_nursery_bytes_with_boost(&self, boost: usize) -> usize {
         use crate::util::options::NurserySize;
         debug_assert!(self.plan().generational().is_some());
         match *self.options.nursery {
@@ -281,7 +292,6 @@ impl<VM: VMBinding> GCTrigger<VM> {
                 // (SpaceOverheadTrigger), so it is capped by
                 // MMTK_NURSERY_ADAPT_MAX_MB instead of the quarter-heap rule; a
                 // fixed heap keeps the quarter-heap cap.
-                let boost = self.nursery_boost.load(Ordering::Relaxed);
                 if boost <= 1 {
                     base
                 } else {

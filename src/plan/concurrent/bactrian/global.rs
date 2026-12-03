@@ -1347,8 +1347,10 @@ impl<VM: VMBinding> Bactrian<VM> {
         if boost <= 1 || !trig.policy.can_heap_size_grow() {
             return 0;
         }
+        // Not `max - max / boost`: once the size cap cuts the boost short,
+        // `max / boost` is smaller than the unboosted budget.
         let max = trig.get_max_nursery_pages();
-        (max - max / boost) * 2
+        max.saturating_sub(trig.get_unboosted_max_nursery_pages()) * 2
     }
 
     pub(super) fn note_quantum_nanos(&self, nanos: u64) {
