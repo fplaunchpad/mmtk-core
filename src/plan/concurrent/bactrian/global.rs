@@ -972,6 +972,15 @@ impl<VM: VMBinding> ConcurrentPlan for Bactrian<VM> {
         self.sliced_marking
     }
 
+    fn barrier_filter_info(&self) -> Option<(Address, Address, &AtomicBool)> {
+        // With aging the young generation also spans the aged pair.
+        if nursery_age() >= 1 {
+            return None;
+        }
+        let c = self.gen.nursery.common();
+        Some((c.start, c.start + c.extent, &self.concurrent_marking_active))
+    }
+
     fn sweep_drained(&self) -> bool {
         !self.sweep_pending.load(Ordering::SeqCst)
     }

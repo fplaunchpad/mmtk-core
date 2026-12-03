@@ -57,6 +57,20 @@ pub trait ConcurrentPlan: Plan {
         false
     }
 
+    /// For a VM-side barrier pre-filter: the young range `[lo, hi)` and the
+    /// flag that is set while a marking cycle is open. `None` when the young
+    /// generation is not exactly one address range (then the VM must not
+    /// filter).
+    fn barrier_filter_info(
+        &self,
+    ) -> Option<(
+        crate::util::Address,
+        crate::util::Address,
+        &std::sync::atomic::AtomicBool,
+    )> {
+        None
+    }
+
     /// Did the pause that JUST ENDED complete a marking cycle (`FinalMark` or
     /// a full STW GC)? Readable after `end_of_gc` has cleared the current
     /// pause — for end-of-collection accounting (a binding's major-cycle
