@@ -977,7 +977,13 @@ impl<VM: VMBinding> ConcurrentPlan for Bactrian<VM> {
         if nursery_age() >= 1 {
             return None;
         }
+        // Only the nursery copy space: young large objects are outside this
+        // range, which the contract allows. A discontiguous space has no
+        // single range.
         let c = self.gen.nursery.common();
+        if !c.contiguous || c.extent == 0 {
+            return None;
+        }
         Some((c.start, c.start + c.extent, &self.concurrent_marking_active))
     }
 
