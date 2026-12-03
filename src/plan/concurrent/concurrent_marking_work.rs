@@ -102,16 +102,23 @@ impl<VM: VMBinding, P: ConcurrentPlan<VM = VM> + PlanTraceObject<VM>, const KIND
             return;
         }
         for i in 0..objects.len() {
-            if i + ahead < objects.len() {
-                Self::prefetch(objects[i + ahead]);
+            // `ahead` is at most MAX_MARK_PREFETCH, so the sum cannot overflow.
+            if let Some(o) = objects.get(i + ahead) {
+                Self::prefetch(*o);
             }
             self.trace_object(objects[i]);
         }
     }
 
+    /// No prefetch on other targets; `mark_prefetch_distance` is 0 there, so
+    /// this is never reached.
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
+    fn prefetch(_o: ObjectReference) {}
+
+    #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     fn prefetch(o: ObjectReference) {
-        #[cfg(target_arch = "x86_64")]
         unsafe {
             use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
             let a = o.to_raw_address().as_usize();
@@ -376,13 +383,23 @@ impl<VM: VMBinding, P: ConcurrentPlan<VM = VM> + PlanTraceObject<VM>, const KIND
     }
 }
 
-/// Prefetch distance for the mark loop (MMTK_MARK_PREFETCH).
+/// Largest accepted MMTK_MARK_PREFETCH. A marking packet holds far fewer
+/// objects than this, so a larger distance could never prefetch anything.
+const MAX_MARK_PREFETCH: usize = 4096;
+
+/// Prefetch distance for the mark loop (MMTK_MARK_PREFETCH, default 8, capped
+/// at MAX_MARK_PREFETCH). Always 0, which selects the plain loop, on targets
+/// without a prefetch implementation.
 fn mark_prefetch_distance() -> usize {
+    if !cfg!(target_arch = "x86_64") {
+        return 0;
+    }
     static D: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *D.get_or_init(|| {
         std::env::var("MMTK_MARK_PREFETCH")
             .ok()
-            .and_then(|v| v.parse().ok())
+            .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(8)
+            .min(MAX_MARK_PREFETCH)
     })
 }
