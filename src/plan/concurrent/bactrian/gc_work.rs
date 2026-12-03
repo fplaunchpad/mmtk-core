@@ -228,10 +228,18 @@ impl<VM: VMBinding> crate::scheduler::GCWork<VM> for BactrianMarkHelper<VM> {
                 }
                 None => {
                     self.plan.mark_busy.fetch_sub(1, SeqCst);
-                    // The leader's packets may still be producing children.
-                    idle += 1;
-                    if idle > 2000 {
-                        break;
+                    // While another tracer is mid-packet its children are
+                    // still to come, so stay available: a helper that left
+                    // here would not come back in this quantum. Only an
+                    // empty queue with nobody busy counts towards giving up;
+                    // the leader ends the quantum in that state anyway.
+                    if self.plan.mark_busy.load(SeqCst) != 0 {
+                        idle = 0;
+                    } else {
+                        idle += 1;
+                        if idle > 2000 {
+                            break;
+                        }
                     }
                     std::hint::spin_loop();
                 }
