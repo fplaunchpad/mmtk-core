@@ -186,6 +186,19 @@ pub struct Bactrian<VM: VMBinding> {
     /// work would not finish before promotion consumed the runway.
     escalate_mark: AtomicBool,
     escalate_sweep: AtomicBool,
+    /// MMTK_NURSERY_ADAPT: nursery pages in use at prepare,
+    /// PROMOTED_BYTES at the previous pause end, the survival EWMA (per mille),
+    /// minors since the last boost change, the survival before the last grow
+    /// (0 = none pending), the minor count before which no grow is tried, the
+    /// current hold length, and the total minor count.
+    nursery_at_prepare: AtomicU64,
+    promoted_at_last_pause: AtomicU64,
+    survival_ewma_pm: AtomicU64,
+    adapt_minors: AtomicU64,
+    survival_before_grow_pm: AtomicU64,
+    adapt_hold_until: AtomicU64,
+    adapt_backoff: AtomicU64,
+    adapt_total_minors: AtomicU64,
     /// diag::MARKED_BYTES at InitialMark; the cycle's marked live size is the
     /// delta at FinalMark (see ConcurrentPlan::last_cycle_marked_bytes).
     marked_bytes_at_cycle_start: AtomicU64,
@@ -403,6 +416,8 @@ impl<VM: VMBinding> Plan for Bactrian<VM> {
         self.quanta_nanos_this_pause.store(0, Ordering::Relaxed);
         self.mature_at_prepare
             .store(self.get_mature_reserved_pages() as u64, Ordering::Relaxed);
+        self.nursery_at_prepare
+            .store(self.gen.nursery.reserved_pages() as u64, Ordering::Relaxed);
         match pause {
             Pause::Full => {
                 // GenImmix's full-heap protocol: bulk-clear unlog bits; the full trace
@@ -602,6 +617,8 @@ impl<VM: VMBinding> Plan for Bactrian<VM> {
         let did_defrag = self.immix_space.end_of_gc();
         self.last_gc_was_defrag.store(did_defrag, Ordering::Relaxed);
 
+        self.adapt_nursery(pause);
+
         match pause {
             Pause::InitialMark => {
                 // Marking state was already armed in prepare() (this pause's own
@@ -709,15 +726,14 @@ impl<VM: VMBinding> Plan for Bactrian<VM> {
                             .policy
                             .get_current_heap_size_in_pages()
                             .saturating_sub(self.get_mature_reserved_pages())
+                            .saturating_sub(self.boosted_nursery_reserve_pages())
                             as u64;
                         let fill_minors = if promo == 0 {
                             u64::MAX
                         } else {
                             (runway / promo).max(1)
                         };
-                        let minor_ms =
-                            self.nursery_pause_ewma_nanos.load(Ordering::Relaxed) as f64 / 1e6;
-                        let target = (slice_max_pause_ms() - minor_ms).max(25.0);
+                        let target = self.slice_target_ms();
                         let per_slice = if fill_minors == u64::MAX {
                             0.0
                         } else {
@@ -1093,6 +1109,128 @@ impl<VM: VMBinding> Bactrian<VM> {
         self.parked_sweep.len()
     }
 
+    /// MMTK_NURSERY_ADAPT=1: grow the nursery while most of it
+    /// survives. Objects that live a little longer than one nursery interval
+    /// (eio: items parked in a fiber's stream for one scheduler round) are
+    /// promoted, marked and swept at a high price; a nursery that spans their
+    /// lifetime lets them die young. Survival only falls once the nursery
+    /// covers that lifetime, so one doubling cannot be judged on its own: the
+    /// nursery keeps doubling while survival stays high, and is judged when it
+    /// cannot grow further (boost max, or the size cap). If survival then is
+    /// not a fifth below the highest it was during the climb, the survivors are
+    /// genuinely long-lived: the boost goes back to 1 and the next climb waits
+    /// an exponentially growing number of minors.
+    fn adapt_nursery(&self, pause: Pause) {
+        let promoted_now = crate::util::copy::PROMOTED_BYTES.load(Ordering::Relaxed) as u64;
+        let promoted = promoted_now.saturating_sub(
+            self.promoted_at_last_pause
+                .swap(promoted_now, Ordering::Relaxed),
+        );
+        if !nursery_adapt() || !matches!(pause, Pause::Nursery) {
+            return;
+        }
+        let trig = &self.gen.common.base.gc_trigger;
+        let nursery_pages = self.nursery_at_prepare.load(Ordering::Relaxed);
+        // Skip minors that ran before the nursery filled (forced pacing pauses):
+        // their survival ratio is not comparable.
+        if nursery_pages == 0 || nursery_pages * 2 < trig.get_max_nursery_pages() as u64 {
+            return;
+        }
+        let nursery_bytes = nursery_pages * crate::util::constants::BYTES_IN_PAGE as u64;
+        let sample = (promoted * 1000 / nursery_bytes).min(1000);
+        let prev = self.survival_ewma_pm.load(Ordering::Relaxed);
+        let ewma = if prev == 0 {
+            sample.max(1)
+        } else {
+            prev - prev / 4 + sample / 4
+        };
+        self.survival_ewma_pm.store(ewma, Ordering::Relaxed);
+        let total = self.adapt_total_minors.fetch_add(1, Ordering::Relaxed) + 1;
+        let minors = self.adapt_minors.fetch_add(1, Ordering::Relaxed) + 1;
+        if minors < ADAPT_WINDOW {
+            return;
+        }
+        let boost = trig.nursery_boost();
+        let debug = std::env::var_os("MMTK_PACE_DEBUG").is_some();
+        let set = |b: usize, why: &str| {
+            trig.set_nursery_boost(b);
+            self.adapt_minors.store(0, Ordering::Relaxed);
+            self.survival_ewma_pm.store(0, Ordering::Relaxed);
+            if debug {
+                eprintln!(
+                    "[nursery] {} boost {} -> {} (survival {}‰, nursery {} MB)",
+                    why,
+                    boost,
+                    b,
+                    ewma,
+                    trig.get_max_nursery_bytes() >> 20
+                );
+            }
+        };
+        // survival_before_grow_pm: the highest survival seen during the
+        // current climb (0 = no climb in progress).
+        let start = self.survival_before_grow_pm.load(Ordering::Relaxed);
+        if ewma > nursery_grow_pm() {
+            if boost == 1 && total < self.adapt_hold_until.load(Ordering::Relaxed) {
+                return;
+            }
+            let before = trig.get_max_nursery_pages();
+            // The next boost, clamped so a maximum that is not a power of two
+            // is never exceeded.
+            let next = (boost * 2).min(nursery_boost_max());
+            let can_grow = next > boost && {
+                trig.set_nursery_boost(next);
+                let grown = trig.get_max_nursery_pages() * 4 >= before * 5;
+                trig.set_nursery_boost(boost);
+                grown
+            };
+            if can_grow {
+                // Reference = the highest survival seen on the way up: the
+                // first sample may come from warm-up (eio_conc_bench: 55 %
+                // at boost 1, then 95 % at 2-16x).
+                self.survival_before_grow_pm
+                    .fetch_max(ewma, Ordering::Relaxed);
+                set(next, "grow");
+            } else if start > 0 && ewma * 5 > start * 4 {
+                // At the top and survival has not fallen by a fifth.
+                self.survival_before_grow_pm.store(0, Ordering::Relaxed);
+                let backoff = self.adapt_backoff.load(Ordering::Relaxed);
+                self.adapt_hold_until
+                    .store(total + backoff, Ordering::Relaxed);
+                self.adapt_backoff
+                    .store((backoff * 2).min(ADAPT_BACKOFF_MAX), Ordering::Relaxed);
+                set(1, "undo");
+            } else if start > 0 {
+                // At the top and the climb helped: keep it.
+                self.survival_before_grow_pm.store(0, Ordering::Relaxed);
+                self.adapt_backoff
+                    .store(ADAPT_BACKOFF_MIN, Ordering::Relaxed);
+                if debug {
+                    eprintln!(
+                        "[nursery] keep boost {} (survival {}‰ from {}‰)",
+                        boost, ewma, start
+                    );
+                }
+            }
+        } else {
+            if start > 0 {
+                // Survival fell below the threshold during the climb: it helped.
+                self.survival_before_grow_pm.store(0, Ordering::Relaxed);
+                self.adapt_backoff
+                    .store(ADAPT_BACKOFF_MIN, Ordering::Relaxed);
+                if debug {
+                    eprintln!(
+                        "[nursery] keep boost {} (survival {}‰ from {}‰)",
+                        boost, ewma, start
+                    );
+                }
+            }
+            if boost > 1 && ewma < ADAPT_SHRINK_PM {
+                set(boost / 2, "shrink");
+            }
+        }
+    }
+
     /// Pages between the trigger's current heap size and mature: what
     /// promotion can consume before the heap is full.
     pub(super) fn runway_pages(&self) -> usize {
@@ -1111,7 +1249,9 @@ impl<VM: VMBinding> Bactrian<VM> {
                 .policy
                 .get_current_heap_size_in_pages()
         };
-        limit.saturating_sub(self.get_mature_reserved_pages())
+        limit
+            .saturating_sub(self.get_mature_reserved_pages())
+            .saturating_sub(self.boosted_nursery_reserve_pages())
     }
 
     /// Objects still to trace in this cycle: parked-but-unexecuted marking
@@ -1177,7 +1317,40 @@ impl<VM: VMBinding> Bactrian<VM> {
     /// pause, floor 10 ms.
     pub(super) fn slice_target_ms(&self) -> f64 {
         let minor_ms = self.nursery_pause_ewma_nanos.load(Ordering::Relaxed) as f64 / 1e6;
-        (slice_max_pause_ms() - minor_ms).max(25.0)
+        let target = (slice_max_pause_ms() - minor_ms).max(25.0);
+        target.max(self.boosted_slice_floor_ms())
+    }
+
+    /// A boosted nursery runs B x fewer minors, so the per-slice
+    /// caps of the mark and sweep quanta give them B x less time per allocated
+    /// byte, and cycles and sweeps outlive their runway (eio_conc_bench at
+    /// 1 GiB: 25 ms mark slices against 3-10 M objects of inflow per minor,
+    /// mature 0.6 -> 4.9 GB in one cycle; 20 ms sweep slices took 5-7 minors
+    /// while each promoted ~600 MB). Such a minor has already blown the pause
+    /// target, so a slice may be as long as the minor itself. 0 when the
+    /// nursery is not boosted.
+    pub(super) fn boosted_slice_floor_ms(&self) -> f64 {
+        if self.gen.common.base.gc_trigger.nursery_boost() > 1 {
+            self.nursery_pause_ewma_nanos.load(Ordering::Relaxed) as f64 / 1e6
+        } else {
+            0.0
+        }
+    }
+
+    /// Pages the boosted part of the nursery and its copy reserve
+    /// take out of the heap limit (SpaceOverheadTrigger adds them as headroom).
+    /// They are not runway for mature growth. 0 when the nursery is not boosted.
+    fn boosted_nursery_reserve_pages(&self) -> usize {
+        let trig = &self.gen.common.base.gc_trigger;
+        let boost = trig.nursery_boost();
+        // A fixed heap gets no such headroom: the boost stays inside it.
+        if boost <= 1 || !trig.policy.can_heap_size_grow() {
+            return 0;
+        }
+        // Not `max - max / boost`: once the size cap cuts the boost short,
+        // `max / boost` is smaller than the unboosted budget.
+        let max = trig.get_max_nursery_pages();
+        max.saturating_sub(trig.get_unboosted_max_nursery_pages()) * 2
     }
 
     pub(super) fn note_quantum_nanos(&self, nanos: u64) {
@@ -1355,6 +1528,14 @@ impl<VM: VMBinding> Bactrian<VM> {
             sweep_slices_this_cycle: AtomicU64::new(0),
             escalate_mark: AtomicBool::new(false),
             escalate_sweep: AtomicBool::new(false),
+            nursery_at_prepare: AtomicU64::new(0),
+            promoted_at_last_pause: AtomicU64::new(0),
+            survival_ewma_pm: AtomicU64::new(0),
+            adapt_minors: AtomicU64::new(0),
+            survival_before_grow_pm: AtomicU64::new(0),
+            adapt_hold_until: AtomicU64::new(0),
+            adapt_backoff: AtomicU64::new(ADAPT_BACKOFF_MIN),
+            adapt_total_minors: AtomicU64::new(0),
             marked_bytes_at_cycle_start: AtomicU64::new(0),
             last_cycle_marked_bytes: AtomicU64::new(0),
             cycle_start_heap_pages: AtomicU64::new(0),
@@ -1648,6 +1829,44 @@ impl<VM: VMBinding> Bactrian<VM> {
         self.aged1
             .set_copy_for_sft_trace(Some(CopySemantics::PromoteToMature));
     }
+}
+
+/// Minors per survival judgement, the hold range (minors) after
+/// an undone grow, and the survival (per mille) below which a boost shrinks.
+const ADAPT_WINDOW: u64 = 4;
+const ADAPT_BACKOFF_MIN: u64 = 64;
+const ADAPT_BACKOFF_MAX: u64 = 4096;
+const ADAPT_SHRINK_PM: u64 = 20;
+
+/// MMTK_NURSERY_ADAPT=1: survival-driven nursery growth.
+fn nursery_adapt() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("MMTK_NURSERY_ADAPT").is_ok_and(|v| v != "0"))
+}
+
+/// MMTK_NURSERY_BOOST_MAX: largest nursery multiplier (default 64).
+fn nursery_boost_max() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("MMTK_NURSERY_BOOST_MAX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&v| v >= 1)
+            .unwrap_or(64)
+    })
+}
+
+/// MMTK_NURSERY_GROW_PCT: survival above which the nursery grows (default 50).
+fn nursery_grow_pm() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("MMTK_NURSERY_GROW_PCT")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v <= 100)
+            .unwrap_or(50)
+            * 10
+    })
 }
 
 /// MMTK_NURSERY_AGE: survivor aging (one extra minor to die before promotion;

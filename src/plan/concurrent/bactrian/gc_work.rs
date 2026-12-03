@@ -420,6 +420,7 @@ impl<VM: VMBinding> crate::scheduler::GCWork<VM> for BactrianSweepQuantum<VM> {
                 .ok()
                 .and_then(|v| v.parse::<f64>().ok())
                 .unwrap_or(20.0)
+                .max(self.plan.boosted_slice_floor_ms())
                 / 1e3,
         );
         let started = std::time::Instant::now();
