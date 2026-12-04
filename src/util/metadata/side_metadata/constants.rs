@@ -39,8 +39,17 @@ pub const VO_BIT_SIDE_METADATA_ADDR: Address =
 /// So, a value of `n` means this ratio must be less than $2^-n$.
 #[cfg(target_pointer_width = "32")]
 pub(super) const LOG_GLOBAL_SIDE_METADATA_WORST_CASE_RATIO: usize = 3;
+/// On 64-bit targets this is 2, not 1. The global area then spans 2^45 bytes, and the local
+/// (policy-specific) area starts at `0x2c00_0000_0000` instead of `0x4c00_0000_0000`. With the
+/// larger global area, local side metadata for the default heap range reached about
+/// `0x59d0_0000_0000`. Linux places position-independent executables and their `brk` heap at a
+/// random address at or above `0x5555_5555_4000` (two thirds of the 47-bit user address space).
+/// Side metadata is mapped at fixed addresses with `MAP_FIXED_NOREPLACE`, so a process whose
+/// executable happened to land on a local metadata range aborted at start-up with
+/// "failed to mmap meta memory: File exists". Starting the local area lower keeps all side
+/// metadata for the default heap range below the executable.
 #[cfg(target_pointer_width = "64")]
-pub(super) const LOG_GLOBAL_SIDE_METADATA_WORST_CASE_RATIO: usize = 1;
+pub(super) const LOG_GLOBAL_SIDE_METADATA_WORST_CASE_RATIO: usize = 2;
 
 /// This constant represents the worst-case ratio of source data size to global+local side metadata.
 /// A value of 1 means the space required for global+local side metadata must be less than 1/2nd of the source data.

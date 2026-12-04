@@ -715,7 +715,7 @@ mod tests {
             offset: SideMetadataOffset::addr(Address::ZERO),
             log_num_of_bits: 1,
             #[cfg(target_pointer_width = "64")]
-            log_bytes_in_region: 0,
+            log_bytes_in_region: 1,
             #[cfg(target_pointer_width = "32")]
             log_bytes_in_region: 2,
         };
@@ -725,7 +725,7 @@ mod tests {
             offset: SideMetadataOffset::layout_after(&spec_1),
             log_num_of_bits: 3,
             #[cfg(target_pointer_width = "64")]
-            log_bytes_in_region: 2,
+            log_bytes_in_region: 3,
             #[cfg(target_pointer_width = "32")]
             log_bytes_in_region: 4,
         };
