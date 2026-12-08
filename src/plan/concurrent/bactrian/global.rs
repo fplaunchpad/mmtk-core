@@ -186,6 +186,14 @@ pub struct Bactrian<VM: VMBinding> {
     /// work would not finish before promotion consumed the runway.
     escalate_mark: AtomicBool,
     escalate_sweep: AtomicBool,
+    /// Stop flag and live count for the quantum's helper packets.
+    pub(super) mark_helpers_stop: AtomicBool,
+    pub(super) mark_helpers_active: std::sync::atomic::AtomicUsize,
+    /// Tracers (leader and helpers) between a steal attempt and
+    /// the end of the packet it got. A packet's children are pushed before
+    /// its tracer leaves this count, so "queue empty and busy == 0" means
+    /// the queue stays empty.
+    pub(super) mark_busy: std::sync::atomic::AtomicUsize,
     /// diag::MARKED_BYTES at InitialMark; the cycle's marked live size is the
     /// delta at FinalMark (see ConcurrentPlan::last_cycle_marked_bytes).
     marked_bytes_at_cycle_start: AtomicU64,
@@ -1355,6 +1363,9 @@ impl<VM: VMBinding> Bactrian<VM> {
             sweep_slices_this_cycle: AtomicU64::new(0),
             escalate_mark: AtomicBool::new(false),
             escalate_sweep: AtomicBool::new(false),
+            mark_helpers_stop: AtomicBool::new(true),
+            mark_helpers_active: std::sync::atomic::AtomicUsize::new(0),
+            mark_busy: std::sync::atomic::AtomicUsize::new(0),
             marked_bytes_at_cycle_start: AtomicU64::new(0),
             last_cycle_marked_bytes: AtomicU64::new(0),
             cycle_start_heap_pages: AtomicU64::new(0),

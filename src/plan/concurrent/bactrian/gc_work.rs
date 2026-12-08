@@ -199,6 +199,56 @@ impl<VM: VMBinding> BactrianMarkQuantum<VM> {
     }
 }
 
+fn par_mark() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("MMTK_PAR_MARK").is_ok_and(|v| v != "0"))
+}
+
+/// Helps a running mark quantum by draining parked marking
+/// packets until the quantum's leader sets the stop flag.
+pub(in crate::plan) struct BactrianMarkHelper<VM: VMBinding> {
+    plan: &'static Bactrian<VM>,
+}
+
+impl<VM: VMBinding> crate::scheduler::GCWork<VM> for BactrianMarkHelper<VM> {
+    fn do_work(&mut self, worker: &mut crate::scheduler::GCWorker<VM>, mmtk: &'static MMTK<VM>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.plan.mark_helpers_active.fetch_add(1, SeqCst);
+        let mut idle = 0u32;
+        while !self.plan.mark_helpers_stop.load(SeqCst) {
+            // Busy from before the steal until the packet's children are
+            // pushed, so the leader never sees "empty, nobody busy" while a
+            // packet is in flight.
+            self.plan.mark_busy.fetch_add(1, SeqCst);
+            match self.plan.pop_marking_packet() {
+                Some(mut w) => {
+                    idle = 0;
+                    w.do_work(worker, mmtk);
+                    self.plan.mark_busy.fetch_sub(1, SeqCst);
+                }
+                None => {
+                    self.plan.mark_busy.fetch_sub(1, SeqCst);
+                    // While another tracer is mid-packet its children are
+                    // still to come, so stay available: a helper that left
+                    // here would not come back in this quantum. Only an
+                    // empty queue with nobody busy counts towards giving up;
+                    // the leader ends the quantum in that state anyway.
+                    if self.plan.mark_busy.load(SeqCst) != 0 {
+                        idle = 0;
+                    } else {
+                        idle += 1;
+                        if idle > 2000 {
+                            break;
+                        }
+                    }
+                    std::hint::spin_loop();
+                }
+            }
+        }
+        self.plan.mark_helpers_active.fetch_sub(1, SeqCst);
+    }
+}
+
 impl<VM: VMBinding> crate::scheduler::GCWork<VM> for BactrianMarkQuantum<VM> {
     fn do_work(&mut self, worker: &mut crate::scheduler::GCWorker<VM>, mmtk: &'static MMTK<VM>) {
         // Work floor (budgeted quanta only): first drain at least as many
@@ -269,22 +319,89 @@ impl<VM: VMBinding> crate::scheduler::GCWork<VM> for BactrianMarkQuantum<VM> {
             .common()
             .los
             .set_marking_full_semantics(true);
-        while let Some(mut w) = self.plan.pop_marking_packet() {
-            w.do_work(worker, mmtk);
-            packets += 1;
-            if let Some(b) = self.budget {
-                match deadline {
-                    None => {
-                        if TRACED.load(Relaxed) - traced_at_start >= quota.unwrap_or(0) {
-                            deadline = Some(std::time::Instant::now() + b);
-                        }
+        // MMTK_PAR_MARK=1: outside single-tracer mode, let the
+        // other workers drain the parked marking queue alongside this one.
+        // Spawned after the LOS switch above, so no helper traces under
+        // nursery LOS semantics. They stop when this leader's loop ends; the
+        // leader waits for them before it restores the LOS mode and does its
+        // accounting.
+        let helpers = if par_mark() && !crate::util::up_trace::up() {
+            mmtk.scheduler.num_workers().saturating_sub(1)
+        } else {
+            0
+        };
+        if helpers > 0 {
+            self.plan
+                .mark_helpers_stop
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let stage =
+                if self.plan.current_pause() == Some(crate::plan::concurrent::Pause::FinalMark) {
+                    crate::scheduler::WorkBucketStage::Closure
+                } else {
+                    crate::scheduler::WorkBucketStage::Final
+                };
+            for _ in 0..helpers {
+                mmtk.scheduler.work_buckets[stage].add(BactrianMarkHelper { plan: self.plan });
+            }
+        }
+        // Budget check: arms the deadline once the work quota is met, then
+        // reports whether it has passed. Always false for unbudgeted quanta.
+        let over_budget = |deadline: &mut Option<std::time::Instant>| -> bool {
+            let Some(b) = self.budget else { return false };
+            match *deadline {
+                None => {
+                    if TRACED.load(Relaxed) - traced_at_start >= quota.unwrap_or(0) {
+                        *deadline = Some(std::time::Instant::now() + b);
                     }
-                    Some(d) => {
-                        if std::time::Instant::now() >= d {
-                            break;
-                        }
-                    }
+                    false
                 }
+                Some(d) => std::time::Instant::now() >= d,
+            }
+        };
+        use std::sync::atomic::Ordering::SeqCst;
+        loop {
+            if helpers > 0 {
+                self.plan.mark_busy.fetch_add(1, SeqCst);
+            }
+            let got = self.plan.pop_marking_packet();
+            let had = got.is_some();
+            if let Some(mut w) = got {
+                w.do_work(worker, mmtk);
+                packets += 1;
+            }
+            if helpers > 0 {
+                self.plan.mark_busy.fetch_sub(1, SeqCst);
+            }
+            if !had {
+                // An empty queue is not the end while a helper is
+                // mid-packet: its children are still to come. Stopping here
+                // left them parked after every budgeted quantum, so the cycle
+                // never looked drained at the next pause (eio_conc_bench: 959
+                // such quanta, cycles of up to 272 slices, RSS 7-16 GB).
+                if helpers == 0 || self.plan.mark_busy.load(SeqCst) == 0 {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            if over_budget(&mut deadline) {
+                break;
+            }
+        }
+        if helpers > 0 {
+            self.plan.mark_helpers_stop.store(true, SeqCst);
+            while self.plan.mark_helpers_active.load(SeqCst) != 0 {
+                std::hint::spin_loop();
+            }
+            // A helper may have stolen a packet after the leader's last
+            // empty check and pushed children since. Finish them alone while
+            // the budget allows; an unbudgeted quantum (FinalMark, emergency)
+            // must leave nothing parked.
+            while !over_budget(&mut deadline) {
+                let Some(mut w) = self.plan.pop_marking_packet() else {
+                    break;
+                };
+                w.do_work(worker, mmtk);
+                packets += 1;
             }
         }
         mmtk.get_plan()
